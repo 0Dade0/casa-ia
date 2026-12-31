@@ -11,6 +11,8 @@ la chiave non arriva mai al browser.
   pubblici di Conad (il punto vendita scelto) e Lidl, e una volta alla settimana per prodotto cerca nei negozi online.
   Per farlo salva in Home Assistant (`.storage/casa_ia_offerte`) i prodotti seguiti, i prezzi obiettivo, le offerte trovate e il costo del mese.
   Usa la chiave anche da sola, con il tetto mensile che imposti, e ne scala il costo dall'aiutante `input_number.claude_credito` se c'è; può mandare una notifica al giorno al telefono scelto. Non fa acquisti.
+- Scheda di un prodotto (dalla 1.2.0): quando la scheda Carrello lo chiede, cerca sul web composizione, valori e formato di un prodotto fotografato
+  e rimanda i dati con la pagina da cui vengono. La foto non passa da qui e non si salva niente, tranne il costo.
 - Accetta solo utenti collegati a Home Assistant.
 
 ## Installazione

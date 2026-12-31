@@ -270,3 +270,28 @@ async def test_credito_in_home(hass, mondo):
     o.d["da_scalare"] = 9
     await o._scala()
     assert float(hass.states.get(off.CREDITO).state) == 0
+
+
+async def test_scheda_prodotto(hass, hass_client, mondo):
+    v = {"kj": 1500, "grassi": 2, "saturi": .5, "zuccheri": 3.5, "fibre": None, "proteine": 13, "sale": .01}
+    x = {"url": "https://produttore.it/pasta", "nome": "Penne", "marca": "Prova", "variante": "", "contenuto": "500 g", "pezzi": None, "ean": "8003170080218",
+         "ingredienti": "Semola di grano duro, acqua", "additivi": [], "bio": False, "nutriscore": None, "per100": v, "residuo": None, "sorgente": None, "altro": "x"}
+    finti = [x, {**x, "url": "https://negozio.it/p", "ingredienti": "Semola e uova"}, {**x, "url": "https://inventato.it/"}, {**x, "url": "https://www.amazon.it/x"}]
+    mondo["web"] = {"stop_reason": "end_turn", "usage": {"input_tokens": 30000, "output_tokens": 600, "server_tool_use": {"web_search_requests": 1}}, "content": [
+        {"type": "web_search_tool_result", "content": [{"url": finti[i]["url"]} for i in (0, 1, 3)]}, {"type": "text", "text": "Ecco " + json.dumps({"prodotti": finti})}]}
+    pag = "<p>Ingredienti: <b>Semola</b> di grano duro, acqua.</p><td>1500 kJ</td><td>2,0</td><td>0,5</td><td>3,5</td><td>13</td><td>0,01</td>"
+    mondo["pagine"] = {u["url"]: pag for u in finti}
+    await _avvia(hass)
+    c = await hass_client()
+    prima = dict(hass.data[off.DATI].d["cfg"])
+    j = await (await c.post(URL, json={"scheda": {"nome": "Penne", "marca": "Prova", "segreto": "no"}, "attivo": True})).json()
+    P = j["scheda"]["prodotti"]
+    assert [(p["sito"], p["riletto"]) for p in P] == [("produttore.it", True), ("negozio.it", False), ("amazon.it", False)] and "altro" not in P[0]
+    assert j["scheda"]["costo"] == pytest.approx(.0133) and j["costo_mese"] == pytest.approx(.0133)
+    assert hass.data[off.DATI].d["cfg"] == prima and "segreto" not in json.dumps(mondo["chieste"])
+    # un valore che nella pagina non c'è: non riletto
+    assert not off.riletta(pag, {**P[0], "per100": {**v, "sale": 9}})
+    for s in ({}, "x", {"nome": " "}):
+        assert (await (await c.post(URL, json={"scheda": s})).json())["scheda"]["errore"]
+    hass.data[off.DATI].d["cfg"]["tetto"] = 0
+    assert (await (await c.post(URL, json={"scheda": {"nome": "Penne"}})).json())["scheda"] == {"errore": "tetto mensile IA raggiunto"}
