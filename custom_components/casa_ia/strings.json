@@ -1,0 +1,10 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Casa IA",
+        "description": "Usa la chiave dell'integrazione Anthropic per le schede di Casa Panel. Non c'è niente da inserire."
+      }
+    }
+  }
+}
