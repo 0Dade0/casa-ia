@@ -5,6 +5,7 @@ Regola: domande, risposte e documenti non si scrivono mai nei log e non si salva
 from __future__ import annotations
 
 import json
+import logging
 
 import aiohttp
 from aiohttp import web
@@ -19,6 +20,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import CAMPI, DOMAIN, INDIRIZZO, INTESTAZIONI, MAX_CORPO, MAX_TOKEN
 
+_LOGGER = logging.getLogger(__name__)
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -28,10 +30,23 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    # le offerte del Carrello sono a parte: se non partono, le schede funzionano lo stesso
+    try:
+        from .offerte import accendi  # noqa: PLC0415
+
+        await accendi(hass, chiave)
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.warning("Offerte del Carrello non avviate (%s)", type(e).__name__)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    try:
+        from .offerte import spegni  # noqa: PLC0415
+
+        spegni(hass)
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.warning("Offerte del Carrello non fermate (%s)", type(e).__name__)
     return True
 
 

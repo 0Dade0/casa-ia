@@ -1,0 +1,257 @@
+"""Prove delle offerte: siti e Anthropic finti, nessuna richiesta vera."""
+from datetime import timedelta
+import html
+import json
+import logging
+
+from aiohttp import web
+import pytest
+from pytest_homeassistant_custom_component.common import async_fire_time_changed, async_mock_service
+
+from homeassistant.util import dt as dt_util
+
+from custom_components.casa_ia import offerte as off
+
+from .test_casa_ia import _avvia
+
+URL = "/api/casa_ia/offerte"
+COLA = {"id": "p1", "nome": "Coca-Cola Zero lattine", "marca": "Coca-Cola", "variante": "Zero", "categoria": "Bevande", "tipo": "cola in lattina",
+        "base": "l", "solo_marca": True, "obiettivo": 2.2, "pagato": 2.33}
+TONNO = {"id": "p2", "nome": "Filetti di tonno", "marca": "Conad", "base": "kg", "solo_marca": False, "obiettivo": 18, "approvati": ["Rio Mare Tonno filetti"]}
+
+
+def _r(**k):
+    return {"id": "p1", "nome": "Coca-Cola Zero", "marca": "Coca-Cola", "formato": "10 x 330 ml", "prezzo": 6.6, "prezzo_prima": 7.69, "carta": False,
+            "stesso": True, "pagina": 3, "n": 0, **k}
+
+
+@pytest.fixture
+async def mondo(hass, aiohttp_server, socket_enabled, monkeypatch):
+    await hass.config.async_set_time_zone("Europe/Rome")
+    oggi = dt_util.now()
+    ms = lambda g: int((oggi + timedelta(days=g)).timestamp() * 1000)  # noqa: E731
+    monkeypatch.setitem(off.BASE, "conad", "conad-superstore-via-di-prova-1")
+    w = {"chieste": [], "conad": [_r()], "lidl": [], "giu": set(), "uso": {"input_tokens": 60000, "output_tokens": 1000}, "stop": "end_turn", "ms": ms, "web": {}, "pagine": {}}
+
+    async def prendi(self, url, massimo=0):
+        if any(g in url for g in w["giu"]):
+            raise off.Fonte("il sito ha risposto 503")
+        if url.startswith(off.CONAD):
+            v = [{"validFrom": ms(-1), "validTo": ms(5), "pdfUrl": off.CONAD_PDF + "a.pdf?_u=1", "feTitle": "BUONO"},
+                 {"validFrom": ms(-300), "validTo": ms(300), "pdfUrl": off.CONAD_PDF + "manuale.pdf"},
+                 {"validFrom": ms(-20), "validTo": ms(-3), "pdfUrl": off.CONAD_PDF + "vecchio.pdf"},
+                 {"validFrom": ms(-1), "validTo": ms(5), "pdfUrl": "https://altro.example/x.pdf"}]
+            return f'<div data-flyers="{html.escape(json.dumps(v))}">'.encode()
+        if url.startswith(off.CONAD_PDF):
+            return b"%PDF-1.5 finto"
+        if url == off.LIDL_MAPPA:
+            a, s, _ = oggi.date().isocalendar()
+            return f"<loc>{off.LIDL}offerte-kw-{s:02d}-{a % 100:02d}/a1</loc><loc>{off.LIDL}parkside-kw-{s:02d}-{a % 100:02d}/a2</loc><loc>{off.LIDL}offerte-kw-01-20/a3</loc>".encode()
+        p = {"fullTitle": "RIO MARE Tonno filetti", "price": {"price": 2.0, "oldPrice": 3.0, "packaging": {"text": "200 g confezione"}}, "storeStartDate": ms(-1) / 1000, "storeEndDate": ms(4) / 1000}
+        return f'<div data-grid-data="{html.escape(json.dumps(p))}">'.encode()
+
+    async def ia(req):
+        c = await req.json()
+        w["chieste"].append(c)
+        if "tools" in c:
+            return web.json_response(w["web"])
+        tipo = "conad" if c["messages"][0]["content"][0]["type"] == "document" else "lidl"
+        return web.json_response({"stop_reason": w["stop"], "usage": w["uso"], "content": [{"type": "text", "text": json.dumps({"offerte": w[tipo]})}]})
+
+    async def pagina(self, url):
+        if url not in w["pagine"]:
+            raise off.Fonte("no")
+        return w["pagine"][url]
+
+    monkeypatch.setattr(off.Offerte, "_pagina_negozio", pagina)
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app.router.add_post("/v1/messages", ia)
+    s = await aiohttp_server(app)
+    monkeypatch.setattr(off, "INDIRIZZO", str(s.make_url("/v1/messages")))
+    monkeypatch.setattr(off.Offerte, "_prendi", prendi)
+    return w
+
+
+async def _giro(hass):
+    o = hass.data[off.DATI]
+    if o._lavoro:
+        await o._lavoro
+    await hass.async_block_till_done()
+    return o
+
+
+async def test_giro_completo(hass, hass_client, mondo, caplog):
+    caplog.set_level(logging.DEBUG)
+    N = async_mock_service(hass, "notify", "mobile_app_davide")
+    mondo["lidl"] = [_r(id="p2", nome="altro", marca="Rio Mare", stesso=False, prezzo=0.01, n=1), _r(id="p9", n=1), _r(id="p2", n=99)]
+    await _avvia(hass)
+    c = await hass_client()
+    j = await (await c.get(URL)).json()
+    assert j["cfg"]["attivo"] is False and j["telefoni"] == ["mobile_app_davide"]
+    r = await c.post(URL, json={"attivo": True, "ora": "07:30", "notifica": "mobile_app_davide", "tetto": 5, "prodotti": [COLA, TONNO], "cerca": True})
+    assert r.status == 200
+    await _giro(hass)
+    j = await (await c.get(URL)).json()
+    assert [f["ok"] for f in j["fonti"]] == [True, True, False], j["fonti"]
+    O = {o["id"]: o for o in j["offerte"]}
+    assert O["p1"]["unitario"] == 2.0 and O["p1"]["sotto"] and O["p1"]["fonte"] == "BUONO, pag. 3"
+    # Lidl: prezzo e formato della pagina, non quelli della risposta
+    assert O["p2"]["prezzo"] == 2.0 and O["p2"]["unitario"] == 10 and O["p2"]["nome"] == "RIO MARE Tonno filetti"
+    assert len(j["offerte"]) == 2 and j["costo_mese"] == pytest.approx(2 * (.006 + .0005))
+    assert len(mondo["chieste"]) == 2 and "2.33" not in json.dumps(mondo["chieste"]) and "2.2" not in json.dumps(mondo["chieste"][0]["messages"])
+    # la Coca-Cola è sotto obiettivo; il tonno di altra marca non è approvato con quel nome
+    assert len(N) == 1 and "Coca-Cola Zero lattine: 6,60 € (2,00 €/l) da Conad" in N[0].data["message"] and "tonno" not in N[0].data["message"]
+    # stesso giorno, stesso elenco: niente nuove letture né nuovi avvisi
+    await c.post(URL, json={"cerca": True})
+    await _giro(hass)
+    assert len(mondo["chieste"]) == 2 and len(N) == 1
+    nostri = " ".join(r.getMessage() for r in caplog.records if "casa_ia" in r.name)
+    assert "Coca" not in nostri and "sk-ant" not in caplog.text
+
+
+async def test_qualita_approvata(hass, mondo):
+    N = async_mock_service(hass, "notify", "mobile_app_x")
+    mondo["conad"], mondo["lidl"] = [], [_r(id="p2", marca="", stesso=False, n=1)]
+    await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"notifica": "mobile_app_x", "prodotti": [{**TONNO, "approvati": []}]})
+    o.cerca(); await _giro(hass)
+    assert not N and len(o.stato()["offerte"]) == 1
+    await o.imposta({"prodotti": [{**TONNO, "approvati": ["RIO MARE Tonno filetti"]}]})
+    o.cerca(); await _giro(hass)
+    assert len(N) == 1
+
+
+async def test_solo_marca_scarta_le_altre(hass, mondo):
+    mondo["conad"] = [_r(nome="Cola Zero", marca="Blues", stesso=False)]
+    await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"prodotti": [COLA]})
+    o.cerca(); await _giro(hass)
+    assert o.stato()["offerte"] == []
+
+
+async def test_fonte_giu_e_risposta_monca(hass, mondo):
+    await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"prodotti": [COLA]})
+    mondo["giu"].add("conad.it")
+    o.cerca(); await _giro(hass)
+    assert [f["ok"] for f in o.stato()["fonti"]] == [False, True, False]
+    mondo["giu"].clear(); mondo["stop"] = "max_tokens"
+    o.cerca(); await _giro(hass)
+    assert "incompleta" in o.stato()["fonti"][0]["testo"] and not o.stato()["offerte"]
+
+
+async def test_tetto(hass, mondo):
+    N = async_mock_service(hass, "notify", "mobile_app_x")
+    await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"prodotti": [COLA], "tetto": 1, "speso": 1.2, "notifica": "mobile_app_x"})
+    o.cerca(); await _giro(hass); o.cerca(); await _giro(hass)
+    assert not mondo["chieste"] and len(N) == 1 and "tetto" in N[0].data["title"]
+
+
+async def test_ogni_giorno_e_si_ferma(hass, mondo, freezer):
+    freezer.move_to("2027-01-04 05:00:00+00:00")
+    e = await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"attivo": True, "ora": "07:30", "prodotti": [COLA]})
+    assert o._lavoro is None
+    freezer.move_to("2027-01-04 06:30:18+00:00")
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert o._lavoro is not None
+    await _giro(hass)
+    assert o.d["ultimo"].startswith("2027-01-04T07:30")
+    assert await hass.config_entries.async_unload(e.entry_id)
+    assert off.DATI not in hass.data
+    o._lavoro = None
+    freezer.move_to("2027-01-05 06:30:18+00:00")
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert o._lavoro is None
+
+
+async def test_se_le_offerte_si_rompono_le_schede_vanno(hass, hass_client, monkeypatch):
+    async def rotto(*a):
+        raise RuntimeError("segreto")
+    monkeypatch.setattr(off, "accendi", rotto)
+    await _avvia(hass)
+    c = await hass_client()
+    assert (await c.post("/api/casa_ia/messaggi", json={"x": 1})).status == 400
+
+
+async def test_senza_accesso(hass, hass_client_no_auth, mondo):
+    await _avvia(hass)
+    c = await hass_client_no_auth()
+    assert (await c.get(URL)).status == 401 and (await c.post(URL, json={})).status == 401
+
+
+def test_configurazione_sporca():
+    c = off.pulisci_cfg(off.BASE, {"ora": "25:99", "notifica": "shell_command.x", "conad": "../../x", "tetto": -1, "attivo": "si",
+                                   "prodotti": [{"id": "../a", "nome": "x"}, {"id": "ok", "nome": "y" * 500, "obiettivo": True}, 3]})
+    assert {k: c[k] for k in ("ora", "notifica", "conad", "tetto", "attivo")} == {k: off.BASE[k] for k in ("ora", "notifica", "conad", "tetto", "attivo")}
+    assert len(c["prodotti"]) == 1 and len(c["prodotti"][0]["nome"]) == 90 and c["prodotti"][0]["obiettivo"] is None
+    assert off.costo({"input_tokens": 200000}) == pytest.approx(.1)
+
+
+def _web(*O, urls=None):
+    return {"stop_reason": "end_turn", "usage": {"input_tokens": 20000, "output_tokens": 400, "server_tool_use": {"web_search_requests": 2}}, "content": [
+        {"type": "web_search_tool_result", "content": [{"url": u} for u in (urls or [o["url"] for o in O])]}, {"type": "text", "text": "Ecco: "},
+        {"type": "text", "text": json.dumps({"offerte": O})}]}
+
+
+def _ld(nome, prezzo, **k):
+    return '<script type="application/ld+json">' + json.dumps({"@graph": [{"@type": "Product", "name": nome, "offers": {"@type": "Offer", "price": prezzo, "priceCurrency": "EUR", **k}}]}) + "</script>"
+
+
+async def test_negozi_online(hass, mondo, freezer):
+    freezer.move_to("2027-01-04 09:00:00+00:00")
+    N = async_mock_service(hass, "notify", "mobile_app_x")
+    mondo["conad"] = []
+    b = {"nome": "Coca-Cola Zero", "marca": "Coca-Cola", "formato": "24 x 33 cl", "prezzo": 1, "stesso": True, "spedizione": 4.9, "gratis_da": 49}
+    U = [f"https://www.negozio{i}.it/p" for i in range(6)]
+    mondo["web"] = _web({**b, "url": U[0]}, {**b, "url": U[1]}, {**b, "url": U[2]}, {**b, "url": "https://inventato.it/p"}, urls=U)
+    mondo["pagine"] = {U[0]: _ld("Coca Cola Zero 24 lattine 33cl", "11,90"), U[1]: _ld("Coca Cola Zero 24x33cl", 9, availability="https://schema.org/OutOfStock")}
+    await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"notifica": "mobile_app_x", "prodotti": [{**COLA, "online": True}]})
+    o.cerca(); await _giro(hass)
+    O = o.stato()["offerte"]
+    assert [x["sito"] for x in O] == ["negozio0.it", "negozio2.it"]  # finito e indirizzo inventato scartati
+    assert O[0]["verificato"] and O[0]["prezzo"] == 11.9 and O[0]["unitario"] == pytest.approx(1.5025, abs=1e-3)
+    assert O[0]["unitario_spedito"] == pytest.approx(16.8 / 7.92, abs=1e-3) and O[0]["sotto"]
+    assert not O[1]["verificato"] and not O[1]["sotto"]  # prezzo non riletto: mai avvisato
+    assert len(N) == 1 and "2,12 €/l) su negozio0.it, spedizione compresa" in N[0].data["message"]
+    assert o.mese() == pytest.approx(.0022 + .02 + .0065, abs=1e-4)
+    n = len(mondo["chieste"])
+    freezer.tick(86400); o.cerca(); await _giro(hass)
+    assert sum("tools" in c for c in mondo["chieste"][n:]) == 0 and len(N) == 1
+    freezer.tick(7 * 86400); o.cerca(); await _giro(hass)
+    assert sum("tools" in c for c in mondo["chieste"][n:]) == 1 and len(N) == 1
+    # la spedizione corretta a mano vale più di quella trovata
+    await o.imposta({"spedizioni": {"negozio0.it": {"costo": 9.9, "gratis_da": None}}})
+    assert not o.stato()["offerte"][0]["sotto"]
+
+
+async def test_mai_indirizzi_di_casa(hass, mondo, monkeypatch):
+    monkeypatch.undo()
+    o = off.Offerte(hass, lambda h: "x")
+    for u in ("http://negozio.it/", "https://192.168.1.30/", "https://192.168.1.30:8123/", "https://localhost/", "https://homeassistant/", "https://a:b@negozio.it/"):
+        with pytest.raises(off.Fonte):
+            await o._pagina_negozio(u)
+
+
+def test_pagina_negozio():
+    assert off.prodotto_pagina(_ld("X", 3) + _ld("Y", 4)) is None
+    assert off.prodotto_pagina(_ld("X", 3, priceCurrency="USD")) is None
+    assert off.prodotto_pagina("<html>") is None
+    assert off.formato_credibile("24 x 33 cl", "24x Coca 33 cl") and not off.formato_credibile("24 x 33 cl", "Coca Cola Zero 33 cl")
+
+
+def test_formato():
+    for t, v in {"10 x 330 ml": (3.3, "l"), "Al kg": (1, "kg"), "2x 200 g": (.4, "kg"), "0,75 l bottglia": (.75, "l"), "250 g x2": (.5, "kg"), "3 pz": (3, "pz")}.items():
+        q, b = off.formato(t)
+        assert (round(q, 6), b) == v, t
+    assert off.formato("0.5 confezione") is None and off.formato("") is None

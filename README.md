@@ -6,7 +6,11 @@ Fa passare le richieste a Claude da Home Assistant, con la chiave già inserita 
 la chiave non arriva mai al browser.
 
 - Non crea entità, non comanda la casa, non offre strumenti all'IA.
-- Non salva e non scrive nei log domande, risposte, foto o documenti.
+- Per le altre schede non salva e non scrive nei log domande, risposte, foto o documenti.
+- Offerte per la scheda Carrello (dalla 1.1.0, spenta finché non la accendi dalla scheda): una volta al giorno legge i volantini
+  pubblici di Conad (il punto vendita scelto) e Lidl, e una volta alla settimana per prodotto cerca nei negozi online.
+  Per farlo salva in Home Assistant (`.storage/casa_ia_offerte`) i prodotti seguiti, i prezzi obiettivo, le offerte trovate e il costo del mese.
+  Usa la chiave anche da sola, con il tetto mensile che imposti; può mandare una notifica al giorno al telefono scelto. Non fa acquisti.
 - Accetta solo utenti collegati a Home Assistant.
 
 ## Installazione
