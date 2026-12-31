@@ -255,3 +255,18 @@ def test_formato():
         q, b = off.formato(t)
         assert (round(q, 6), b) == v, t
     assert off.formato("0.5 confezione") is None and off.formato("") is None
+
+
+async def test_credito_in_home(hass, mondo):
+    from homeassistant.setup import async_setup_component
+    await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"prodotti": [COLA]})
+    o.cerca(); await _giro(hass)  # senza aiutante: nessun errore, il costo resta da scalare
+    assert o.stato()["fonti"][0]["ok"] and o.d["da_scalare"] == pytest.approx(.013)
+    assert await async_setup_component(hass, "input_number", {"input_number": {"claude_credito": {"min": 0, "max": 1000, "step": .0001, "initial": 4}}})
+    await o._invia({"messages": [{"content": [{"type": "x"}]}]})
+    assert float(hass.states.get(off.CREDITO).state) == pytest.approx(4 - .0195) and o.d["da_scalare"] == 0
+    o.d["da_scalare"] = 9
+    await o._scala()
+    assert float(hass.states.get(off.CREDITO).state) == 0

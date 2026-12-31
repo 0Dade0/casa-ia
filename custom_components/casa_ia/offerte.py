@@ -33,6 +33,7 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN, INDIRIZZO, INTESTAZIONI
 
 DATI = f"{DOMAIN}_offerte"
+CREDITO = "input_number.claude_credito"  # il «Credito Claude» in Home di Casa Panel
 MODELLO = "claude-haiku-5-5"
 AGENTE = {"User-Agent": "CasaPanel/1.0", "Accept": "*/*", "Accept-Language": "it-IT"}
 CONAD = "https://www.conad.it/ricerca-negozi/"
@@ -293,7 +294,7 @@ class Offerte:
         v = await self._store.async_load() or {}
         self.d = {"cfg": {**BASE, **v.get("cfg", {})}, "fonti": v.get("fonti", []), "ultimo": v.get("ultimo", ""),
                   "lette": v.get("lette", {}), "costi": v.get("costi", {}), "avvisate": v.get("avvisate", {}), "avviso_tetto": v.get("avviso_tetto", ""),
-                  "ultimo_avviso": v.get("ultimo_avviso", "")}
+                  "ultimo_avviso": v.get("ultimo_avviso", ""), "da_scalare": float(v.get("da_scalare", 0) or 0)}
         self._programma()
 
     def spegni(self) -> None:
@@ -583,9 +584,27 @@ class Offerte:
             if r.status != 200:
                 raise Fonte({401: "chiave IA non valida", 413: "volantino troppo grande per l'IA", 429: "IA occupata o limite di spesa raggiunto", 529: "IA occupata"}.get(r.status, f"l'IA ha risposto {r.status}"))
             j = await r.json(content_type=None)
-        self.d["costi"][m] = float(self.d["costi"].get(m, 0)) + costo(j.get("usage") or {})
+        speso = costo(j.get("usage") or {})
+        self.d["costi"][m] = float(self.d["costi"].get(m, 0)) + speso
+        self.d["da_scalare"] += speso
+        await self._scala()
         await self._salva()
         return j
+
+    async def _scala(self) -> None:
+        """Toglie dal credito in Home quanto speso davvero; se l'aiutante manca o non risponde si riprova alla prossima richiesta."""
+        st, q = self.hass.states.get(CREDITO), self.d["da_scalare"]
+        try:
+            ora = float(st.state) if st else None
+        except ValueError:
+            ora = None
+        if ora is None or q < 0.0001:
+            return
+        try:
+            await self.hass.services.async_call("input_number", "set_value", {"entity_id": CREDITO, "value": max(0, round(ora - q, 4))}, blocking=True)
+        except Exception:  # noqa: BLE001 - il contatore non deve fermare la ricerca
+            return
+        self.d["da_scalare"] = 0.0
 
     # --- avvisi: al massimo un riepilogo al giorno, mai due volte la stessa offerta ---
 
