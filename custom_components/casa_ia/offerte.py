@@ -66,6 +66,8 @@ REGOLE = (
     "Riporta un'offerta solo se è lo stesso tipo di articolo di un prodotto dell'elenco (id = quello dell'elenco). "
     "stesso = true solo se marca, variante e tipo di confezione (lattina o bottiglia) coincidono; il numero di pezzi può cambiare. "
     "Se il prodotto ha solo_marca = true, riporta solo offerte con stesso = true. "
+    "obbligatorie ed escluse sono le caratteristiche che l'articolo deve o non deve avere: con una esclusa o una obbligatoria diversa, stesso = false. "
+    "In nome copia la denominazione completa, con le parole su varietà, origine, metodo (selvaggio, allevato), zero o senza zuccheri, lattina o bottiglia. "
     "Copia nome, marca, formato e prezzo come sono scritti; formato come «6 x 1,5 l», «500 g» o «3 pz», vuoto se non è scritto. "
     "prezzo = quello da pagare per una confezione, in euro; prezzo_prima = quello barrato, altrimenti null. "
     "Se il prezzo è all'etto o al kg, scrivi formato «100 g» o «1 kg». Non calcolare e non inventare niente: "
@@ -79,6 +81,7 @@ REGOLE_ONLINE = (
     "Alla fine rispondi solo con un JSON, senza altro testo: "
     '{"offerte":[{"url":"indirizzo esatto del risultato","nome":"","marca":"","formato":"24 x 33 cl","prezzo":0.0,"stesso":true,"spedizione":null,"gratis_da":null}]} '
     "con al massimo 4 offerte. stesso = true solo se marca, variante e tipo di confezione (lattina o bottiglia) coincidono; con solo_marca = true riporta solo quelle. "
+    "obbligatorie ed escluse sono le caratteristiche che l'articolo deve o non deve avere: cerca quello giusto e non riportare gli altri. "
     "prezzo in euro per la confezione indicata in formato; spedizione = costo di spedizione in euro e gratis_da = ordine minimo per averla gratis, null se non sono scritti. "
     'Se non trovi niente: {"offerte":[]}'
 )
@@ -264,6 +267,33 @@ def scheda_pulita(o: Any, veri: set) -> dict | None:
     return x if x["nome"] else None
 
 
+def _parole(x: Any) -> list[str]:
+    """Parole normalizzate; lo spazio finale vuol dire parola intera, altrimenti basta l'inizio."""
+    return [pul(w) + (" " if str(w).endswith(" ") else "") for w in (x if isinstance(x, list) else [])[:40] if isinstance(w, str) and pul(w)]
+
+
+def tipologia(o: dict, p: dict) -> str:
+    """Confronta quello che c'è scritto nell'offerta con le caratteristiche fisse: "si", "no" oppure "boh" se non è scritto.
+    Le parole arrivano dalla scheda Carrello, che usa la stessa regola (funzione tipologia in carrello.html)."""
+    k = pul(o["marca"] + " " + o["nome"])[:120]
+    if k in p.get("scartati", []):
+        return "no"
+    if k in p.get("visti", []):
+        return "si"
+    t = re.sub(r" (?:non|not) \S+", " ", " " + pul(f"{o['marca']} {o['nome']} {o['formato']}") + " ")
+    boh = False
+    for c in p.get("fisse", []):
+        si, no = (any(" " + w in t for w in c[x]) for x in ("si", "no"))
+        if c["m"] == "no":
+            if si:
+                return "no"
+        elif (no and (c["vince"] or not si)) or (c["assente"] and not si):
+            return "no"
+        elif no or not si:
+            boh = True
+    return "boh" if boh else "si"
+
+
 def pulisci_cfg(vecchia: dict, d: dict) -> dict:
     """Accetta dalla scheda solo i campi previsti."""
     c = dict(vecchia)
@@ -295,6 +325,11 @@ def pulisci_cfg(vecchia: dict, d: dict) -> dict:
             for k in ("obiettivo", "pagato"):
                 v[k] = float(p[k]) if isinstance(p.get(k), (int, float)) and not isinstance(p[k], bool) and 0 < p[k] < 10000 else None
             v["approvati"] = [pul(a)[:120] for a in p.get("approvati", [])[:40]] if isinstance(p.get("approvati"), list) else []
+            for k in ("visti", "scartati"):
+                v[k] = [pul(a)[:120] for a in p[k][:80]] if isinstance(p.get(k), list) else []
+            v["fisse"] = [{"n": str(x.get("n") or "")[:40], "m": x["m"], "si": _parole(x.get("si")), "no": _parole(x.get("no")),
+                           "assente": x.get("assente") is True, "vince": x.get("vince") is True}
+                          for x in (p["fisse"][:20] if isinstance(p.get("fisse"), list) else []) if isinstance(x, dict) and x.get("m") in ("ob", "no") and _parole(x.get("si"))]
             L.append(v)
         c["prodotti"] = L
     return c
@@ -303,7 +338,7 @@ def pulisci_cfg(vecchia: dict, d: dict) -> dict:
 def sotto_obiettivo(o: dict, prodotti: dict[str, dict], oggi: str, sped: dict | None = None) -> bool:
     """Da avvisare: valida oggi, sotto il prezzo obiettivo, e stesso prodotto oppure alternativa di qualità già approvata."""
     p = prodotti.get(o["id"])
-    if not p or not p.get("obiettivo") or o.get("unitario") is None or not o["dal"] <= oggi <= o["al"]:
+    if not p or tipologia(o, p) != "si" or not p.get("obiettivo") or o.get("unitario") is None or not o["dal"] <= oggi <= o["al"]:
         return False
     unitario = o["unitario"]
     if o["negozio"] == "online":  # solo prezzi riletti sul sito, spedizione compresa
@@ -396,7 +431,8 @@ class Offerte:
 
     async def _giro(self) -> None:
         fonti = []
-        elenco = [{k: p[k] for k in ("id", "nome", "marca", "variante", "categoria", "tipo", "solo_marca")} for p in self.d["cfg"]["prodotti"]]
+        elenco = [{k: p[k] for k in ("id", "nome", "marca", "variante", "categoria", "tipo", "solo_marca")} | {k: [x["n"] for x in p.get("fisse", []) if x["m"] == m] for k, m in (("obbligatorie", "ob"), ("escluse", "no"))}
+                  for p in self.d["cfg"]["prodotti"]]
         if not elenco:
             fonti = [{"nome": "Ricerca", "ok": False, "testo": "nessun prodotto da cercare"}]
         else:
@@ -438,7 +474,7 @@ class Offerte:
         V = volantini_conad((await self._prendi(pagina)).decode("utf-8", "replace"), oggi)
         if not V:
             raise Fonte("nessun volantino in corso nella pagina del negozio")
-        firma, errore = _firma(elenco), None
+        firma, errore = _firma_prodotti(elenco), None
         for v in V:
             k = "conad|" + v["url"].split("?")[0]
             if self.d["lette"].get(k, {}).get("firma") == firma + v["url"]:
@@ -475,7 +511,7 @@ class Offerte:
         L = list({(x["nome"], x["formato"], x["prezzo"], x["dal"]): x for x in L}.values())[:500]
         if not L:
             raise Fonte("nessuna offerta leggibile sul sito")
-        firma = _firma(elenco) + _firma(L)
+        firma = _firma_prodotti(elenco) + _firma(L)
         if self.d["lette"].get("lidl", {}).get("firma") != firma:
             righe = "\n".join(f"{i}. {x['nome']} | {x['formato'] or '-'} | {x['prezzo']:.2f} €" for i, x in enumerate(L, 1))
             R = await self._chiedi([{"type": "text", "text": "<volantino negozio=\"Lidl\">\n" + righe + "\n</volantino>"}], elenco)
@@ -500,14 +536,14 @@ class Offerte:
             raise Fonte("nessun prodotto segnato per l'acquisto online")
         prima = (oggi - timedelta(days=ONLINE_GIORNI)).isoformat()
         L = self.d["lette"]
-        da_fare = sorted((p for p in E if (v := L.get("online|" + p["id"])) is None or v["letto"] <= prima or v["firma"] != _firma(p)),
+        da_fare = sorted((p for p in E if (v := L.get("online|" + p["id"])) is None or v["letto"] <= prima or v["firma"] != _firma_prodotti(p)),
                          key=lambda p: L.get("online|" + p["id"], {}).get("letto", ""))
         for p in da_fare[:ONLINE_AL_GIORNO]:
             O = []
             for r in await self._cerca_web(p):
                 if o := await self._controlla(r, p, oggi):
                     O.append(o)
-            L["online|" + p["id"]] = {"firma": _firma(p), "letto": oggi.isoformat(), "al": (oggi + timedelta(days=ONLINE_GIORNI + 3)).isoformat(), "offerte": O}
+            L["online|" + p["id"]] = {"firma": _firma_prodotti(p), "letto": oggi.isoformat(), "al": (oggi + timedelta(days=ONLINE_GIORNI + 3)).isoformat(), "offerte": O}
             await self._salva()
         resto = max(0, len(da_fare) - ONLINE_AL_GIORNO)
         return f"{len(E) - resto} prodotti cercati negli ultimi {ONLINE_GIORNI} giorni, {self._quante('online')}" + (f", {resto} nei prossimi giorni" if resto else "")
@@ -516,7 +552,7 @@ class Offerte:
         corpo = {"model": MODELLO, "max_tokens": 6000, "system": REGOLE_ONLINE, "output_config": {"effort": "low"},
                  "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2, "blocked_domains": VIETATI,
                             "user_location": {"type": "approximate", "country": "IT", "timezone": "Europe/Rome"}}],
-                 "messages": [{"role": "user", "content": json.dumps({k: p[k] for k in ("nome", "marca", "variante", "tipo", "solo_marca")}, ensure_ascii=False)}]}
+                 "messages": [{"role": "user", "content": json.dumps({k: p[k] for k in ("nome", "marca", "variante", "tipo", "solo_marca", "obbligatorie", "escluse")}, ensure_ascii=False)}]}
         j = await self._invia(corpo)
         if j.get("stop_reason") != "end_turn":
             return []
@@ -616,7 +652,8 @@ class Offerte:
         return b.decode("utf-8", "replace")
 
     def _quante(self, neg: str) -> str:
-        n = sum(1 for l in self.d["lette"].values() for o in l["offerte"] if o["negozio"] == neg)
+        P = {p["id"]: p for p in self.d["cfg"]["prodotti"]}
+        n = sum(1 for l in self.d["lette"].values() for o in l["offerte"] if o["negozio"] == neg and o["id"] in P and tipologia(o, P[o["id"]]) == "si")
         return f"{n} sui tuoi prodotti"
 
     @staticmethod
@@ -714,6 +751,12 @@ class Offerte:
 
 def _firma(x: Any) -> str:
     return hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()[:20]
+
+
+def _firma_prodotti(x: Any) -> str:
+    """Senza le caratteristiche fisse: cambiarle riordina i risultati già trovati, non fa rileggere e ripagare i volantini."""
+    via = lambda p: {k: v for k, v in p.items() if k not in ("obbligatorie", "escluse")}  # noqa: E731
+    return _firma([via(p) for p in x] if isinstance(x, list) else via(x))
 
 
 # ---------- collegamento con la scheda ----------

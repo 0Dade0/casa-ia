@@ -295,3 +295,42 @@ async def test_scheda_prodotto(hass, hass_client, mondo):
         assert (await (await c.post(URL, json={"scheda": s})).json())["scheda"]["errore"]
     hass.data[off.DATI].d["cfg"]["tetto"] = 0
     assert (await (await c.post(URL, json={"scheda": {"nome": "Penne"}})).json())["scheda"] == {"errore": "tetto mensile IA raggiunto"}
+
+
+FISSE = {
+    "salmone": [{"n": "Selvaggio", "m": "ob", "si": ["selvagg", "wild", "sockeye"], "no": ["allevat", "norveg"]}],
+    "cola": [{"n": "Zero zuccheri", "m": "ob", "si": ["zero ", "senza zuccher"], "no": ["light"], "assente": True}, {"n": "Senza caffeina", "m": "no", "si": ["senza caffeina"], "no": []}],
+}
+
+
+@pytest.mark.parametrize(("quale", "nome", "atteso"), [
+    ("salmone", "Salmone norvegese affumicato", "no"), ("salmone", "Salmone selvaggio Sockeye", "si"), ("salmone", "Salmone affumicato", "boh"),
+    ("salmone", "Salmone non selvaggio", "boh"), ("salmone", "Salmone selvaggio o norvegese", "boh"),
+    ("cola", "Coca-Cola 24 lattine", "no"), ("cola", "Coca-Cola Zero Zuccheri", "si"), ("cola", "Coca-Cola Light", "no"), ("cola", "Coca-Cola Zero senza caffeina", "no"), ("cola", "Coca-Cola Zerottina", "no"),
+])
+def test_tipologia(quale, nome, atteso):
+    p = off.pulisci_cfg(off.BASE, {"prodotti": [{"id": "a", "nome": "x", "fisse": FISSE[quale]}]})["prodotti"][0]
+    o = {"marca": "Prova", "nome": nome, "formato": "100 g"}
+    assert off.tipologia(o, p) == atteso
+    assert off.tipologia(o, {**p, "visti": [off.pul("Prova " + nome)]}) == "si" and off.tipologia(o, {**p, "scartati": [off.pul("Prova " + nome)]}) == "no"
+
+
+async def test_caratteristiche_fisse(hass, mondo):
+    """Un altro tipo di prodotto non è mai sotto obiettivo e non avvisa, e cambiare le caratteristiche non fa ripagare i volantini."""
+    N = async_mock_service(hass, "notify", "mobile_app_x")
+    mondo["conad"] = [_r(nome="Coca-Cola", prezzo=5)]  # l'IA sbaglia: dice «stesso», ma è quella normale
+    await _avvia(hass)
+    o = hass.data[off.DATI]
+    await o.imposta({"notifica": "mobile_app_x", "prodotti": [{**COLA, "fisse": FISSE["cola"]}]})
+    o.cerca(); await _giro(hass)
+    assert not N and not o.stato()["offerte"][0]["sotto"] and "0 sui tuoi prodotti" in o.d["fonti"][0]["testo"]
+    assert '"obbligatorie": ["Zero zuccheri"], "escluse": ["Senza caffeina"]' in mondo["chieste"][0]["messages"][0]["content"][-1]["text"]
+    n = len(mondo["chieste"])
+    await o.imposta({"prodotti": [{**COLA, "fisse": []}]})
+    o.cerca(); await _giro(hass)
+    assert len(mondo["chieste"]) == n and len(N) == 1
+
+
+def test_fisse_sporche():
+    p = off.pulisci_cfg(off.BASE, {"prodotti": [{"id": "a", "nome": "x", "visti": "no", "fisse": [3, {"m": "ob", "si": []}, {"m": "boh", "si": ["a"]}, {"n": 5, "m": "ob", "si": ["Àb ", 4], "no": None}]}]})["prodotti"][0]
+    assert p["visti"] == [] and p["fisse"] == [{"n": "5", "m": "ob", "si": ["ab "], "no": [], "assente": False, "vince": False}]

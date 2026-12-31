@@ -13,6 +13,8 @@ la chiave non arriva mai al browser.
   Usa la chiave anche da sola, con il tetto mensile che imposti, e ne scala il costo dall'aiutante `input_number.claude_credito` se c'è; può mandare una notifica al giorno al telefono scelto. Non fa acquisti.
 - Scheda di un prodotto (dalla 1.2.0): quando la scheda Carrello lo chiede, cerca sul web composizione, valori e formato di un prodotto fotografato
   e rimanda i dati con la pagina da cui vengono. La foto non passa da qui e non si salva niente, tranne il costo.
+- Caratteristiche fisse (dalla 1.3.0): un'offerta è valida, e avvisa, solo se nel testo ci sono le caratteristiche obbligatorie del prodotto
+  e nessuna di quelle escluse. Lo decide il codice sulle parole dell'offerta, non l'IA.
 - Accetta solo utenti collegati a Home Assistant.
 
 ## Installazione
