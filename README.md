@@ -15,6 +15,8 @@ la chiave non arriva mai al browser.
   e rimanda i dati con la pagina da cui vengono. La foto non passa da qui e non si salva niente, tranne il costo.
 - Caratteristiche fisse (dalla 1.3.0): un'offerta è valida, e avvisa, solo se nel testo ci sono le caratteristiche obbligatorie del prodotto
   e nessuna di quelle escluse. Lo decide il codice sulle parole dell'offerta, non l'IA.
+- Offerte che convengono (dalla 1.4.0): avvisa solo sotto il prezzo al litro o al kg che paghi già, spedizione compresa e oltre il risparmio minimo impostato.
+  Le spese di spedizione le legge dal sito del negozio, solo se può convenire, e le ricontrolla dopo 90 giorni.
 - Accetta solo utenti collegati a Home Assistant.
 
 ## Installazione

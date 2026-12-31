@@ -216,7 +216,7 @@ async def test_negozi_online(hass, mondo, freezer):
     mondo["pagine"] = {U[0]: _ld("Coca Cola Zero 24 lattine 33cl", "11,90"), U[1]: _ld("Coca Cola Zero 24x33cl", 9, availability="https://schema.org/OutOfStock")}
     await _avvia(hass)
     o = hass.data[off.DATI]
-    await o.imposta({"notifica": "mobile_app_x", "prodotti": [{**COLA, "online": True}]})
+    await o.imposta({"notifica": "mobile_app_x", "soglia_perc": 5, "soglia_euro": 1, "prodotti": [{**COLA, "online": True}]})
     o.cerca(); await _giro(hass)
     O = o.stato()["offerte"]
     assert [x["sito"] for x in O] == ["negozio0.it", "negozio2.it"]  # finito e indirizzo inventato scartati
@@ -224,7 +224,7 @@ async def test_negozi_online(hass, mondo, freezer):
     assert O[0]["unitario_spedito"] == pytest.approx(16.8 / 7.92, abs=1e-3) and O[0]["sotto"]
     assert not O[1]["verificato"] and not O[1]["sotto"]  # prezzo non riletto: mai avvisato
     assert len(N) == 1 and "2,12 €/l) su negozio0.it, spedizione compresa" in N[0].data["message"]
-    assert o.mese() == pytest.approx(.0022 + .02 + .0065, abs=1e-4)
+    assert o.mese() == pytest.approx(3 * (.0022 + .02) + .0065, abs=1e-4)  # ricerca, più due negozi con la spedizione da trovare
     n = len(mondo["chieste"])
     freezer.tick(86400); o.cerca(); await _giro(hass)
     assert sum("tools" in c for c in mondo["chieste"][n:]) == 0 and len(N) == 1
@@ -334,3 +334,62 @@ async def test_caratteristiche_fisse(hass, mondo):
 def test_fisse_sporche():
     p = off.pulisci_cfg(off.BASE, {"prodotti": [{"id": "a", "nome": "x", "visti": "no", "fisse": [3, {"m": "ob", "si": []}, {"m": "boh", "si": ["a"]}, {"n": 5, "m": "ob", "si": ["Àb ", 4], "no": None}]}]})["prodotti"][0]
     assert p["visti"] == [] and p["fisse"] == [{"n": "5", "m": "ob", "si": ["ab "], "no": [], "assente": False, "vince": False}]
+
+
+def _o(**k):
+    return {"id": "p1", "nome": "Coca-Cola Zero lattina", "marca": "Coca-Cola", "formato": "24 x 33 cl", "prezzo": 14.0, "unitario": 14 / 7.92, "base": "l", "stesso": True,
+            "negozio": "online", "sito": "n.it", "spedizione": 0, "gratis_da": None, "verificato": True, "dal": "2026-01-01", "al": "2027-12-31", **k}
+
+
+def test_conviene_rispetto_a_quanto_pago():
+    p = off.pulisci_cfg(off.BASE, {"prodotti": [{**COLA, "obiettivo": None}]})["prodotti"][0]
+    v = lambda o, sped=None, **c: off.conviene(o, {"p1": p}, "2026-12-31", c, sped)  # noqa: E731
+    # in negozio 24 lattine a 2,33 €/l costano 18,45 €
+    assert v(_o()) and v(_o(spedizione=2)) and not v(_o(spedizione=3)) and not v(_o(spedizione=None))
+    assert v(_o(spedizione=3), soglia_perc=5, soglia_euro=1)
+    assert not v(_o(), {"n.it": {"fasce": [{"fino_kg": 5, "costo": 1}, {"fino_kg": 20, "costo": 9}], "gratis_da": None, "riletto": True}})  # pesa 8,5 kg
+    assert v(_o(), {"n.it": {"fasce": [{"fino_kg": 20, "costo": 9}], "gratis_da": 10, "riletto": True}})
+    assert not v(_o(), {"n.it": {"costo": 0, "fasce": [], "gratis_da": None, "riletto": False}})  # letta solo dall'IA: non avvisa
+    n = {"negozio": "conad", "prezzo": 7.6, "unitario": 7.6 / 3.3}
+    assert v(_o(**n)) and not v(_o(**{**n, "negozio": "lidl"})) and v(_o(**{**n, "negozio": "lidl"}), abituale="lidl")
+    assert not v(_o(**{**n, "prezzo": 7.69, "unitario": 2.3303}))
+
+
+async def test_spedizioni_dal_sito(hass, mondo, freezer):
+    freezer.move_to("2027-01-04 09:00:00+00:00")
+    N = async_mock_service(hass, "notify", "mobile_app_x")
+    mondo["conad"] = []
+    b = {"nome": "Coca-Cola Zero 24 lattine", "marca": "Coca-Cola", "formato": "24 x 33 cl", "prezzo": 14, "stesso": True, "spedizione": None, "gratis_da": None}
+    mondo["web"] = _web({**b, "url": "https://www.buono.it/p"}, {**b, "url": "https://www.caro.it/p", "prezzo": 18})
+    mondo["pagine"] = {"https://www.buono.it/p": _ld(b["nome"], 14), "https://www.caro.it/p": _ld(b["nome"], 18), "https://www.buono.it/": '<a href="/info">Spese di <b>spedizione</b></a><a href="https://altro.it/spedizioni">x</a>',
+                       "https://www.buono.it/info": "<p>Spedizione in Italia: 1,90 € fino a 30 kg. Gratis da 49 €</p>"}
+    risposta = {"trovato": True, "url": "x", "fasce": [{"fino_kg": 30, "costo": 1.9}], "gratis_da": 49, "nota": ""}
+    vere = off.Offerte._invia
+
+    async def invia(self, corpo):
+        if corpo["system"] != off.REGOLE_SPED:
+            return await vere(self, corpo)
+        mondo["chieste"].append(corpo)
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": json.dumps(risposta)}]}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(off.Offerte, "_invia", invia)
+        await _avvia(hass)
+        o = hass.data[off.DATI]
+        await o.imposta({"notifica": "mobile_app_x", "prodotti": [{**COLA, "obiettivo": None, "online": True}]})
+        o.cerca(); await _giro(hass)
+        s = o.stato()
+        assert list(s["siti"]) == ["buono.it"] and s["siti"]["buono.it"]["riletto"] and s["siti"]["buono.it"]["url"] == "https://www.buono.it/info"  # caro.it non può convenire: non si cerca
+        assert [x["sotto"] for x in s["offerte"]] == [True, False] and len(N) == 1 and "buono.it" in N[0].data["message"]
+        n = len(mondo["chieste"])
+        freezer.tick(86400); o.cerca(); await _giro(hass)
+        assert len(mondo["chieste"]) == n
+        # non pubblicata: si riprova dopo un mese, non ogni giorno
+        o.d["siti"].clear(); risposta["trovato"] = False
+        o.cerca(); await _giro(hass)
+        assert o.d["siti"]["buono.it"] == {"trovato": False, "letto": "2027-01-05"} and not any(x["sotto"] for x in o.stato()["offerte"])
+
+
+def test_spedizione_pulita():
+    f = lambda **k: off.spedizione_pulita({"trovato": True, "fasce": [{"fino_kg": None, "costo": 6.9}], "gratis_da": 60, **k}, "Costo 6,90 € gratis sopra 60 euro")  # noqa: E731
+    assert f()["riletto"] and f()["costo"] == 6.9 and not f(gratis_da=59)["riletto"]
+    assert f(fasce=[3, {"costo": "x"}], gratis_da=None) is None and off.spedizione_pulita([], "") is None
